@@ -10,28 +10,20 @@ def parse_cookies(s):
     return {k.strip(): v.strip() for k, v in (i.split('=', 1) for i in s.split(';') if '=' in i)}
 
 
-def verify_main(cookies):
-    try:
-        r = requests.get("https://www.facebook.com/me", cookies=cookies,
-                         headers={"user-agent": UA}, allow_redirects=False, timeout=15)
-        if r.status_code == 200 and "login" not in r.url.lower():
-            return True, cookies.get("c_user", "unknown")
-    except Exception:
-        pass
-    return False, None
-
-
 def get_dtsg(cookies):
-    try:
-        r = requests.get("https://business.facebook.com/", cookies=cookies,
-                         headers={"user-agent": UA}, timeout=20)
-        m = re.search(r'"DTSGInitialData",\[\],\{"token":"(.*?)"', r.text)
-        if m:
-            return m.group(1)
-        m = re.search(r'name="fb_dtsg"\s+value="([^"]+)"', r.text)
-        return m.group(1) if m else None
-    except Exception:
-        return None
+    """Business portal se fb_dtsg token — yahi asli cookie validity check hai"""
+    for url in ("https://business.facebook.com/", "https://www.facebook.com/"):
+        try:
+            r = requests.get(url, cookies=cookies, headers={"user-agent": UA}, timeout=20)
+            m = re.search(r'"DTSGInitialData",\[\],\{"token":"(.*?)"', r.text)
+            if m:
+                return m.group(1)
+            m = re.search(r'name="fb_dtsg"\s+value="([^"]+)"', r.text)
+            if m:
+                return m.group(1)
+        except Exception:
+            continue
+    return None
 
 
 def get_pages(cookies, dtsg):
@@ -112,7 +104,7 @@ function st(m,t){s.textContent=m;s.className='status on '+t;}
 b.onclick=async()=>{
 const ck=document.getElementById('ck').value.trim();
 if(!ck){st('Cookie daalo','err');return}
-b.disabled=true;b.textContent='Extracting...';st('⏳ Verify kar raha hoon...','load');rc.classList.add('hide');
+b.disabled=true;b.textContent='Extracting...';st('⏳ Extract kar raha hoon...','load');rc.classList.add('hide');
 try{
 const r=await fetch('/extract',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cookie:ck})});
 const d=await r.json();
@@ -121,9 +113,9 @@ st('✅ Done!','ok');
 sum.innerHTML=`<b>UID:</b> ${d.main_uid} &nbsp;|&nbsp; <b>Total:</b> ${d.total_pages} &nbsp;|&nbsp; <b>Valid:</b> ${d.valid_pages}`;
 tb.innerHTML='';
 d.pages.forEach((p,i)=>{
-const s=p.valid?'<span class="v">✓ VALID</span>':'<span class="x">✗ INVALID</span>';
-const t=p.page_token?`<code>${p.page_token.substring(0,40)}...</code>`:'—';
-tb.innerHTML+=`<tr><td>${i+1}</td><td><code>${p.page_id}</code></td><td>${p.name||'-'}</td><td>${s}</td><td>${t}</td></tr>`;
+const stt=p.valid?'<span class="v">✓ VALID</span>':'<span class="x">✗ INVALID</span>';
+const t=p.page_token?`<code>${p.page_token}</code>`:'—';
+tb.innerHTML+=`<tr><td>${i+1}</td><td><code>${p.page_id}</code></td><td>${p.name||'-'}</td><td>${stt}</td><td>${t}</td></tr>`;
 });
 dl.href='/download/'+d.download_id;dl.classList.remove('hide');rc.classList.remove('hide');
 }catch(e){st('❌ '+e.message,'err')}
@@ -145,21 +137,20 @@ def extract():
         return jsonify({"ok": False, "error": "Cookie khali hai"}), 400
 
     cookies = parse_cookies(ck)
-    if "c_user" not in cookies or "xs" not in cookies:
-        return jsonify({"ok": False, "error": "c_user ya xs missing"}), 400
+    uid = cookies.get("c_user")
+    if not uid or "xs" not in cookies:
+        return jsonify({"ok": False, "error": "c_user ya xs missing — poori cookie daalo"}), 400
 
-    ok, uid = verify_main(cookies)
-    if not ok:
-        return jsonify({"ok": False, "error": "Cookie INVALID ya expired"}), 401
-
+    # Cookie validity ka asli test: fb_dtsg mil raha hai ya nahi
     dtsg = get_dtsg(cookies)
     if not dtsg:
-        return jsonify({"ok": False, "error": "fb_dtsg nahi mila"}), 400
+        return jsonify({"ok": False, "error": "Cookie expired ya invalid — fresh cookie lo"}), 401
 
     pd = get_pages(cookies, dtsg)
     if not pd:
         return jsonify({"ok": False, "error": "Page list nahi mili"}), 400
 
+    # Flexible parsing — response ka format kabhi bhi ho
     pids = []
     if isinstance(pd, dict):
         for k in ("payload", "data", "page_ids", "pages"):
@@ -170,9 +161,13 @@ def extract():
             if isinstance(v, dict):
                 pids = [str(x) for x in v.keys()]
                 break
+        # agar payload ek string/list-of-dicts hai
+        if not pids and isinstance(pd.get("payload"), list):
+            pids = [str(x.get("page_id", x)) if isinstance(x, dict) else str(x)
+                    for x in pd["payload"]]
 
     if not pids:
-        return jsonify({"ok": False, "error": "Koi page nahi mila"}), 400
+        return jsonify({"ok": False, "error": f"Koi page nahi mila. Raw: {str(pd)[:150]}"}), 400
 
     results = []
     for pid in pids:
@@ -187,7 +182,7 @@ def extract():
         if tok:
             valid, info = verify_token(tok)
         results.append({"page_id": pid, "page_token": tok, "valid": valid,
-                        "name": info.get("name", "-"), "info": info})
+                        "name": info.get("name", "-")})
 
     dl_id = uuid.uuid4().hex[:12]
     STORE[dl_id] = {"main_uid": uid, "pages": results, "_ts": time.time()}
