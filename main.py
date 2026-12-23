@@ -1,60 +1,137 @@
 from flask import Flask, request, jsonify, Response
-import requests, re, json, uuid, time, os
+from curl_cffi import requests as crequests
+import re, json, uuid, time, os
 
 app = Flask(__name__)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 STORE = {}
 
 
+def sanitize_cookie(s):
+    s = s.replace("\n", " ").replace("\r", " ").replace('"', "").replace("'", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def parse_cookies(s):
-    return {k.strip(): v.strip() for k, v in (i.split('=', 1) for i in s.split(';') if '=' in i)}
+    return {k.strip(): v.strip() for k, v in
+            (i.split("=", 1) for i in s.split(";") if "=" in i)}
 
 
-def get_dtsg(cookies):
-    """Business portal se fb_dtsg token — yahi asli cookie validity check hai"""
-    for url in ("https://business.facebook.com/", "https://www.facebook.com/"):
+def get_tokens(cookies):
+    """fb_dtsg, lsd, jazoest nikaalo — business pehle, phir www/mbasic"""
+    sess = crequests.Session()
+    sess.cookies.update(cookies)
+
+    urls = [
+        "https://business.facebook.com/",
+        "https://www.facebook.com/",
+        "https://mbasic.facebook.com/",
+    ]
+
+    dtsg_patterns = [
+        r'"DTSGInitialData",\[\],\{[^{}]*"token":"([^"]+)"',
+        r'name="fb_dtsg"\s+value="([^"]+)"',
+        r'"fb_dtsg":"([^"]+)"',
+    ]
+    lsd_patterns = [
+        r'"LSD",\[\],\{[^{}]*"token":"([^"]+)"',
+        r'name="lsd"\s+value="([^"]+)"',
+        r'"lsd":"([^"]+)"',
+    ]
+
+    for url in urls:
         try:
-            r = requests.get(url, cookies=cookies, headers={"user-agent": UA}, timeout=20)
-            m = re.search(r'"DTSGInitialData",\[\],\{"token":"(.*?)"', r.text)
-            if m:
-                return m.group(1)
-            m = re.search(r'name="fb_dtsg"\s+value="([^"]+)"', r.text)
-            if m:
-                return m.group(1)
+            r = sess.get(url, impersonate="chrome", timeout=25)
+            html = r.text
+
+            dtsg = None
+            for p in dtsg_patterns:
+                m = re.search(p, html)
+                if m:
+                    dtsg = m.group(1)
+                    break
+
+            if not dtsg:
+                continue
+
+            lsd = None
+            for p in lsd_patterns:
+                m = re.search(p, html)
+                if m:
+                    lsd = m.group(1)
+                    break
+
+            jazoest = "2" + str(sum(ord(c) for c in dtsg))
+            return sess, dtsg, lsd, jazoest, url
+
         except Exception:
             continue
-    return None
+
+    return sess, None, None, None, None
 
 
-def get_pages(cookies, dtsg):
+def post_business(sess, url, data):
+    headers = {
+        "user-agent": UA,
+        "accept": "*/*",
+        "accept-language": "en-US,en;q=0.9",
+        "content-type": "application/x-www-form-urlencoded",
+        "origin": "https://business.facebook.com",
+        "referer": "https://business.facebook.com/",
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
     try:
-        r = requests.post(
-            "https://business.facebook.com/business/biz_tools/get_page_id_list",
-            cookies=cookies,
-            headers={"user-agent": UA, "content-type": "application/x-www-form-urlencoded",
-                     "referer": "https://business.facebook.com/"},
-            data={"fb_dtsg": dtsg, "__a": "1"}, timeout=20)
+        r = sess.post(url, data=data, headers=headers,
+                      impersonate="chrome", timeout=25)
         return r.json()
     except Exception:
         return None
 
 
-def get_token(cookies, dtsg, pid):
-    try:
-        r = requests.post(
-            "https://business.facebook.com/business/biz_tools/get_page_access_token",
-            cookies=cookies,
-            headers={"user-agent": UA, "content-type": "application/x-www-form-urlencoded",
-                     "referer": "https://business.facebook.com/"},
-            data={"page_id": pid, "fb_dtsg": dtsg, "__a": "1"}, timeout=20)
-        return r.json()
-    except Exception:
-        return None
+def get_pages(sess, dtsg, lsd, jazoest, uid):
+    payload = {
+        "fb_dtsg": dtsg,
+        "jazoest": jazoest,
+        "lsd": lsd or "",
+        "__a": "1",
+        "__req": "1",
+        "__user": uid,
+        "av": "0",
+    }
+    return post_business(
+        sess,
+        "https://business.facebook.com/business/biz_tools/get_page_id_list",
+        payload,
+    )
+
+
+def get_token(sess, dtsg, lsd, jazoest, uid, pid):
+    payload = {
+        "page_id": pid,
+        "fb_dtsg": dtsg,
+        "jazoest": jazoest,
+        "lsd": lsd or "",
+        "__a": "1",
+        "__req": "1",
+        "__user": uid,
+        "av": "0",
+    }
+    return post_business(
+        sess,
+        "https://business.facebook.com/business/biz_tools/get_page_access_token",
+        payload,
+    )
 
 
 def verify_token(token):
     try:
-        r = requests.get(f"https://graph.facebook.com/me?access_token={token}&fields=id,name", timeout=15)
+        r = crequests.get(
+            f"https://graph.facebook.com/me?access_token={token}&fields=id,name",
+            impersonate="chrome",
+            timeout=15,
+        )
         d = r.json()
         return "error" not in d, d
     except Exception as e:
@@ -132,25 +209,26 @@ def home():
 @app.route("/extract", methods=["POST"])
 def extract():
     data = request.get_json(silent=True) or {}
-    ck = (data.get("cookie") or "").strip()
+    ck = sanitize_cookie((data.get("cookie") or "").strip())
     if not ck:
         return jsonify({"ok": False, "error": "Cookie khali hai"}), 400
 
     cookies = parse_cookies(ck)
     uid = cookies.get("c_user")
     if not uid or "xs" not in cookies:
-        return jsonify({"ok": False, "error": "c_user ya xs missing — poori cookie daalo"}), 400
+        return jsonify({"ok": False, "error": "c_user ya xs missing"}), 400
 
-    # Cookie validity ka asli test: fb_dtsg mil raha hai ya nahi
-    dtsg = get_dtsg(cookies)
+    sess, dtsg, lsd, jazoest, source = get_tokens(cookies)
     if not dtsg:
-        return jsonify({"ok": False, "error": "Cookie expired ya invalid — fresh cookie lo"}), 401
+        return jsonify({
+            "ok": False,
+            "error": "fb_dtsg nahi mila — Facebook server IP block kar raha hai ya cookie expired. Fresh cookie try karo."
+        }), 401
 
-    pd = get_pages(cookies, dtsg)
+    pd = get_pages(sess, dtsg, lsd, jazoest, uid)
     if not pd:
-        return jsonify({"ok": False, "error": "Page list nahi mili"}), 400
+        return jsonify({"ok": False, "error": "Business page list nahi mili"}), 400
 
-    # Flexible parsing — response ka format kabhi bhi ho
     pids = []
     if isinstance(pd, dict):
         for k in ("payload", "data", "page_ids", "pages"):
@@ -161,17 +239,13 @@ def extract():
             if isinstance(v, dict):
                 pids = [str(x) for x in v.keys()]
                 break
-        # agar payload ek string/list-of-dicts hai
-        if not pids and isinstance(pd.get("payload"), list):
-            pids = [str(x.get("page_id", x)) if isinstance(x, dict) else str(x)
-                    for x in pd["payload"]]
 
     if not pids:
         return jsonify({"ok": False, "error": f"Koi page nahi mila. Raw: {str(pd)[:150]}"}), 400
 
     results = []
     for pid in pids:
-        tr = get_token(cookies, dtsg, pid)
+        tr = get_token(sess, dtsg, lsd, jazoest, uid, pid)
         tok = None
         if isinstance(tr, dict):
             for k in ("access_token", "token", "page_access_token"):
@@ -181,8 +255,12 @@ def extract():
         valid, info = (False, {})
         if tok:
             valid, info = verify_token(tok)
-        results.append({"page_id": pid, "page_token": tok, "valid": valid,
-                        "name": info.get("name", "-")})
+        results.append({
+            "page_id": pid,
+            "page_token": tok,
+            "valid": valid,
+            "name": info.get("name", "-"),
+        })
 
     dl_id = uuid.uuid4().hex[:12]
     STORE[dl_id] = {"main_uid": uid, "pages": results, "_ts": time.time()}
@@ -192,9 +270,13 @@ def extract():
             STORE.pop(k, None)
 
     return jsonify({
-        "ok": True, "main_uid": uid, "total_pages": len(results),
+        "ok": True,
+        "main_uid": uid,
+        "total_pages": len(results),
         "valid_pages": sum(1 for p in results if p["valid"]),
-        "pages": results, "download_id": dl_id,
+        "pages": results,
+        "download_id": dl_id,
+        "token_source": source,
     })
 
 
@@ -204,9 +286,13 @@ def dl(dl_id):
     if not item:
         return jsonify({"error": "Expired"}), 404
     clean = {k: v for k, v in item.items() if k != "_ts"}
-    return Response(json.dumps(clean, indent=2, ensure_ascii=False),
-                    mimetype="application/json",
-                    headers={"Content-Disposition": f'attachment; filename="fb_{item["main_uid"]}.json"'})
+    return Response(
+        json.dumps(clean, indent=2, ensure_ascii=False),
+        mimetype="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="fb_{item["main_uid"]}.json"'
+        },
+    )
 
 
 @app.route("/health")
